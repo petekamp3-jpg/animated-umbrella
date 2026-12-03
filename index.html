@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube player bridge</title>
+<!--
+  PLAYER BRIDGE
+  Host THIS file on any free https static host (GitHub Pages, Netlify, Cloudflare Pages ...).
+  Your local index.html frames it as   https://your-host/player.html?v=VIDEO_ID
+  YouTube then sees a real https page as the embedder (a Referer header is sent), so no Error 153.
+
+  It only ever embeds youtube-nocookie.com, only for a strict 11-character video id,
+  and passes the player's status back to the page that framed it. Nothing is stored or sent anywhere else.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 15px/1.5 system-ui, sans-serif }
+  iframe { border: 0; width: 100%; height: 100%; display: block }
+  p { margin: 0; padding: 1.2rem }
+</style>
+</head>
+<body>
+<script>
+(function () {
+  var up = function (s) { try { parent.postMessage(s, "*"); } catch (e) {} };
+  var say = function (t) { document.body.innerHTML = ""; var p = document.createElement("p"); p.textContent = t; document.body.appendChild(p); };
+
+  // Opened straight from disk: no https origin, so it can't do its job.
+  if (!/^https?:$/.test(location.protocol)) { say("This page must be hosted on an https address (GitHub Pages, Netlify ...). Opened from a file it cannot fix Error 153."); return; }
+
+  var q = new URLSearchParams(location.search);
+  var id = (q.get("v") || "").replace(/[^\w-]/g, "");
+  if (id.length !== 11) { say("Missing or invalid video id. Use player.html?v=VIDEO_ID"); up(JSON.stringify({ event: "onError", info: 2 })); return; }
+
+  var p = new URLSearchParams({ rel: 0, playsinline: 1, autoplay: 1, enablejsapi: 1, origin: location.origin });
+  var start = parseInt(q.get("start"), 10);
+  if (start > 0) p.set("start", start);
+
+  var y = document.createElement("iframe");
+  y.title = "YouTube video player";
+  y.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+  y.allowFullscreen = true;
+  y.referrerPolicy = "strict-origin-when-cross-origin";
+  y.onload = function () { try { y.contentWindow.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*"); } catch (e) {} };
+  y.src = "https://www.youtube-nocookie.com/embed/" + id + "?" + p;
+  document.body.appendChild(y);
+
+  // tell the app this page loaded, then pass the player's key events up
+  up(JSON.stringify({ event: "bridgeReady" }));
+  var infos = 0;
+  addEventListener("message", function (e) {
+    if (e.source !== y.contentWindow || typeof e.data !== "string") return;
+    var d = e.data;
+    if (/"event":"(onReady|onStateChange|onError)"/.test(d)) up(d);
+    else if (d.indexOf('"event":"infoDelivery"') > -1 && infos++ < 3) up(d);
+  });
+})();
+</script>
+</body>
+</html>
