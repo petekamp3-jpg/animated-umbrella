@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube player bridge</title>
+<!--
+  PLAYER BRIDGE
+  Host THIS file on any free https static host (GitHub Pages, Netlify, Cloudflare Pages ...).
+  Your local index.html frames it as   https://your-host/player.html?v=VIDEO_ID
+  YouTube then sees a real https page as the embedder (a Referer header is sent), so no Error 153.
+
+  SHORTS (the app adds &loop=1 for every Short) get their own quiet player:
+    - none of YouTube's controls, title, pause symbol or watermark: the embed is started with controls=0 and never receives the mouse
+    - a thin time bar that shows ONLY while the mouse is over the video (never on a loop, a scroll or a new Short), click or drag it to seek
+    - click the video = pause / play, with no symbol
+    - the loop is done here, a moment before the end, instead of YouTube's own loop (which makes its controls flash at every restart)
+  Normal videos (no &loop=1) work exactly as before.
+
+  It only ever embeds youtube-nocookie.com, only for a strict 11-character video id,
+  and passes the player's status back to the page that framed it. Nothing is stored or sent anywhere else.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 15px/1.5 system-ui, sans-serif; overflow: hidden }
+  iframe { border: 0; width: 100%; height: 100%; display: block }
+  p { margin: 0; padding: 1.2rem }
+  /* Shorts only */
+  body.short iframe { pointer-events: none }
+  #hit { position: absolute; inset: 0; z-index: 1; cursor: pointer; -webkit-tap-highlight-color: transparent }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; z-index: 2; box-sizing: border-box; padding: 0 12px 10px; display: flex; align-items: flex-end; cursor: pointer; touch-action: none;
+         background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.45)); opacity: 0; pointer-events: none; transition: opacity .15s }
+  body.hov #bar { opacity: 1; pointer-events: auto }
+  #trk { position: relative; flex: 1; height: 24px }
+  #rail, #fill { position: absolute; left: 0; top: 50%; height: 3px; transform: translateY(-50%); border-radius: 3px; transition: height .1s }
+  #rail { right: 0; background: rgba(255,255,255,.35) }
+  #fill { width: 0; background: #f33 }
+  #dot { position: absolute; top: 50%; left: 0; width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px; border-radius: 50%; background: #f33; transform: scale(0); transition: transform .1s }
+  #bar:hover #rail, #bar:hover #fill, #bar.drag #rail, #bar.drag #fill { height: 5px }
+  #bar:hover #dot, #bar.drag #dot { transform: scale(1) }
+</style>
+</head>
+<body>
+<script>
+(function () {
+  var up = function (s) { try { parent.postMessage(s, "*"); } catch (e) {} };
+  var say = function (t) { document.body.innerHTML = ""; var p = document.createElement("p"); p.textContent = t; document.body.appendChild(p); };
+
+  // Opened straight from disk: no https origin, so it can't do its job.
+  if (!/^https?:$/.test(location.protocol)) { say("This page must be hosted on an https address (GitHub Pages, Netlify ...). Opened from a file it cannot fix Error 153."); return; }
+
+  var q = new URLSearchParams(location.search);
+  var id = (q.get("v") || "").replace(/[^\w-]/g, "");
+  if (id.length !== 11) { say("Missing or invalid video id. Use player.html?v=VIDEO_ID"); up(JSON.stringify({ event: "onError", info: 2 })); return; }
+
+  var shorts = q.get("loop") === "1"; // the app sets this for every Short
+  var p = new URLSearchParams({ rel: 0, playsinline: 1, autoplay: 1, enablejsapi: 1, origin: location.origin });
+  var start = parseInt(q.get("start"), 10);
+  if (start > 0) p.set("start", start);
+
+  if (shorts) { // no YouTube chrome at all; the loop is done below, not with YouTube's loop parameters
+    p.set("controls", 0); p.set("fs", 0); p.set("disablekb", 1); p.set("iv_load_policy", 3); p.set("modestbranding", 1);
+    document.body.classList.add("short");
+  }
+
+  var YT = "https://www.youtube-nocookie.com";
+  var y = document.createElement("iframe");
+  y.title = "YouTube video player";
+  y.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+  y.allowFullscreen = true;
+  y.referrerPolicy = "strict-origin-when-cross-origin";
+  y.onload = function () { try { y.contentWindow.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*"); } catch (e) {} };
+  y.src = YT + "/embed/" + id + "?" + p;
+  document.body.appendChild(y);
+
+  var cmd = function (func, args) { try { y.contentWindow.postMessage(JSON.stringify({ event: "command", func: func, args: args || [] }), YT); } catch (e) {} };
+
+  // ---------- Shorts: own click-to-pause, own loop, own time bar ----------
+  var S = null;
+  if (shorts) {
+    var st = -1, dur = 0, pos = 0, at = performance.now(), sawTime = false, loopT = 0, lastRestart = 0, ownHov = false, appHov = false, drag = false;
+    var mk = function (tag, id, parent) { var n = document.createElement(tag); n.id = id; parent.appendChild(n); return n; };
+    var hit = mk("div", "hit", document.body), bar = mk("div", "bar", document.body), trk = mk("div", "trk", bar);
+    mk("div", "rail", trk); var fill = mk("div", "fill", trk), dot = mk("div", "dot", trk);
+    hit.setAttribute("role", "button"); hit.setAttribute("aria-label", "Pause or play");
+    bar.setAttribute("role", "slider"); bar.setAttribute("aria-label", "Seek");
+
+    var playing = function () { return st === 1 || st === 3; };
+    var cur = function () { return playing() && dur > 0 ? Math.min(dur, pos + (performance.now() - at) / 1000) : pos; };
+    var restart = function () { lastRestart = performance.now(); pos = 0; at = lastRestart; cmd("seekTo", [0, true]); cmd("playVideo"); arm(); };
+    function arm() { // restart a moment BEFORE the end, so YouTube never reaches its end screen and never shows its controls
+      clearTimeout(loopT);
+      if (!playing() || !(dur >= 2)) return;
+      loopT = setTimeout(restart, Math.max(250, (dur - cur()) * 1000 - 150));
+    }
+    var toggle = function () { // click = pause / play; nothing is drawn
+      if (playing()) { pos = cur(); at = performance.now(); st = 2; clearTimeout(loopT); cmd("pauseVideo"); }
+      else { st = 1; at = performance.now(); cmd("playVideo"); arm(); }
+      try { parent.focus(); } catch (e) {} // give the keyboard (Up / Down) back to the app
+    };
+    var showBar = function () { document.body.classList.toggle("hov", ownHov || appHov); };
+
+    // the mouse over the video (the app tells us about the part of the video its own layer covers)
+    hit.addEventListener("pointermove", function (e) { if (e.pointerType === "mouse") { ownHov = true; showBar(); } });
+    bar.addEventListener("pointermove", function (e) { if (e.pointerType === "mouse") { ownHov = true; showBar(); } });
+    document.documentElement.addEventListener("mouseleave", function () { ownHov = false; showBar(); });
+    hit.addEventListener("click", toggle);
+
+    // the bar: click or drag to seek
+    var seek = function (e, last) {
+      if (!(dur > 0)) return;
+      var r = trk.getBoundingClientRect(), f = Math.min(1, Math.max(0, (e.clientX - r.left) / (r.width || 1)));
+      pos = f * dur; at = performance.now(); draw(); cmd("seekTo", [pos, !!last]); if (last) arm();
+    };
+    bar.addEventListener("pointerdown", function (e) { if (e.button) return; drag = true; bar.classList.add("drag"); try { bar.setPointerCapture(e.pointerId); } catch (x) {} seek(e, false); e.preventDefault(); });
+    bar.addEventListener("pointermove", function (e) { if (drag) seek(e, false); });
+    var end = function (e) { if (!drag) return; drag = false; bar.classList.remove("drag"); seek(e, true); try { parent.focus(); } catch (x) {} };
+    bar.addEventListener("pointerup", end); bar.addEventListener("pointercancel", function () { drag = false; bar.classList.remove("drag"); });
+    bar.addEventListener("click", function (e) { e.stopPropagation(); });
+
+    function draw() { var f = dur > 0 ? Math.min(1, cur() / dur) * 100 : 0; fill.style.width = f + "%"; dot.style.left = f + "%"; }
+    (function tick() { if (document.body.classList.contains("hov")) draw(); requestAnimationFrame(tick); })();
+
+    S = {
+      info: function (i) { // what YouTube reports: time, length, state
+        if (!i) return;
+        if (i.duration > 0) dur = i.duration;
+        if (typeof i.currentTime === "number" && !(performance.now() - lastRestart < 1200 && i.currentTime > dur - 1.5)) { pos = i.currentTime; at = performance.now(); sawTime = true; } // (a report from just before the restart is ignored)
+        if (typeof i.playerState === "number") st = i.playerState;
+        arm();
+      },
+      state: function (n) { st = n; if (n === 0) restart(); else arm(); },
+      fromApp: function (m) { // the page that framed us: click on its layer, mouse over the video
+        if (m.func === "togglePlay") toggle();
+        else if (m.func === "hover") { appHov = !!(m.args && m.args[0]); showBar(); }
+        else if (!sawTime && (m.func === "seekTo" || m.func === "playVideo")) cmd(m.func, m.args); // blind player (no time reports): the app's own loop backup may work it
+      }
+    };
+  }
+
+  // tell the app this page loaded, then pass the player's key events up
+  up(JSON.stringify({ event: "bridgeReady" }));
+  var infos = 0;
+  addEventListener("message", function (e) {
+    if (typeof e.data !== "string") return;
+    var d = e.data;
+    if (S && e.source === parent) { try { var m = JSON.parse(d); if (m && m.event === "command") S.fromApp(m); } catch (x) {} return; }
+    if (e.source !== y.contentWindow) return;
+    if (S) {
+      try {
+        var j = JSON.parse(d);
+        if (j.event === "infoDelivery") S.info(j.info);
+        else if (j.event === "onStateChange") S.state(+j.info);
+      } catch (x) {}
+    }
+    if (/"event":"(onReady|onStateChange|onError)"/.test(d)) up(d);
+    else if (d.indexOf('"event":"infoDelivery"') > -1 && infos++ < 3) up(d);
+  });
+})();
+</script>
+</body>
+</html>
