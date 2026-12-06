@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube player bridge</title>
+<!--
+  PLAYER BRIDGE  (clean version: no YouTube buttons on top of the video)
+  Host THIS file on any free https static host (GitHub Pages, Netlify, Cloudflare Pages ...).
+  Your local index.html frames it as   https://your-host/player.html?v=VIDEO_ID
+  YouTube then sees a real https page as the embedder (a Referer header is sent), so no Error 153.
+
+  What this version does:
+  - No YouTube controls at all: no play / skip buttons, no settings, no CC, no volume, no title and channel,
+    no fullscreen button, no YouTube logo. Not while it plays, not when it loops, not on the next Short.
+    (controls=0 and friends, and the YouTube frame never receives the mouse, so it never wakes its own buttons up.)
+  - Click (or tap) the video: it pauses / plays, with no button drawn.
+  - A thin red progress bar and the time (0:02 / 0:43) appear ONLY while the mouse is over the video.
+    Click the bar to jump to that spot.
+  - Shorts loop: when the app adds &loop=1 (it does for every Short) the video repeats forever.
+
+  It only ever embeds youtube-nocookie.com, only for a strict 11-character video id,
+  and passes the player's status back to the page that framed it. Nothing is stored or sent anywhere else.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 15px/1.5 system-ui, sans-serif; overflow: hidden }
+  p { margin: 0; padding: 1.2rem }
+  #stage { position: relative; width: 100%; height: 100% }
+  /* the YouTube frame never gets the mouse, so none of its own buttons can ever show up */
+  iframe { border: 0; width: 100%; height: 100%; display: block; pointer-events: none }
+  /* invisible layer on top: click = pause / play */
+  #hit { position: absolute; inset: 0; cursor: default; -webkit-tap-highlight-color: transparent }
+  /* progress bar + time: only while the mouse is over the video */
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 28px; opacity: 0; transition: opacity .15s; cursor: pointer; z-index: 2 }
+  #stage:hover #bar { opacity: 1 }
+  #track { position: absolute; left: 12px; right: 12px; bottom: 8px; height: 3px; border-radius: 3px; background: rgba(255,255,255,.35); transition: height .12s }
+  #bar:hover #track { height: 6px }
+  #fill { height: 100%; width: 0; border-radius: 3px; background: #f00 }
+  #time { position: absolute; left: 12px; bottom: 20px; padding: 2px 8px; border-radius: 10px; background: rgba(0,0,0,.55); font-size: 13px; font-variant-numeric: tabular-nums; pointer-events: none }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+(function () {
+  var up = function (s) { try { parent.postMessage(s, "*"); } catch (e) {} };
+  var stage = document.getElementById("stage");
+  var say = function (t) { document.body.innerHTML = ""; var p = document.createElement("p"); p.textContent = t; document.body.appendChild(p); };
+
+  // Opened straight from disk: no https origin, so it can't do its job.
+  if (!/^https?:$/.test(location.protocol)) { say("This page must be hosted on an https address (GitHub Pages, Netlify ...). Opened from a file it cannot fix Error 153."); return; }
+
+  var q = new URLSearchParams(location.search);
+  var id = (q.get("v") || "").replace(/[^\w-]/g, "");
+  if (id.length !== 11) { say("Missing or invalid video id. Use player.html?v=VIDEO_ID"); up(JSON.stringify({ event: "onError", info: 2 })); return; }
+
+  // controls=0 hides the bar and the title row, fs=0 the fullscreen button, disablekb=1 the keyboard shortcuts,
+  // iv_load_policy=3 the pop-up cards, cc_load_policy=0 the captions, modestbranding=1 the big logo
+  var p = new URLSearchParams({ rel: 0, playsinline: 1, autoplay: 1, enablejsapi: 1, origin: location.origin, controls: 0, fs: 0, disablekb: 1, iv_load_policy: 3, cc_load_policy: 0, modestbranding: 1 });
+  var start = parseInt(q.get("start"), 10);
+  if (start > 0) p.set("start", start);
+
+  // Shorts: loop forever (YouTube's loop needs the playlist parameter set to the same video id)
+  var loop = q.get("loop") === "1";
+  if (loop) { p.set("loop", 1); p.set("playlist", id); }
+
+  var YT = "https://www.youtube-nocookie.com";
+  var y = document.createElement("iframe");
+  y.title = "YouTube video player";
+  y.allow = "autoplay; encrypted-media; picture-in-picture";
+  y.referrerPolicy = "strict-origin-when-cross-origin";
+  y.tabIndex = -1;
+  y.onload = function () { try { y.contentWindow.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*"); } catch (e) {} };
+  y.src = YT + "/embed/" + id + "?" + p;
+  stage.appendChild(y);
+
+  var cmd = function (func, args) { try { y.contentWindow.postMessage(JSON.stringify({ event: "command", func: func, args: args || [] }), YT); } catch (e) {} };
+
+  // ---- click the video: pause / play (nothing is drawn) ----
+  var state = -1, cur = 0, dur = 0;
+  var hit = document.createElement("div"); hit.id = "hit"; stage.appendChild(hit);
+  hit.addEventListener("click", function () { cmd(state === 1 || state === 3 ? "pauseVideo" : "playVideo"); });
+
+  // ---- progress bar and time: visible only while the mouse is over the video ----
+  var bar = document.createElement("div"); bar.id = "bar";
+  var track = document.createElement("div"); track.id = "track";
+  var fill = document.createElement("div"); fill.id = "fill";
+  var time = document.createElement("div"); time.id = "time"; time.textContent = "0:00 / 0:00";
+  track.appendChild(fill); bar.appendChild(track); bar.appendChild(time); stage.appendChild(bar);
+  var fmt = function (s) { s = Math.max(0, Math.floor(s || 0)); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), r = s % 60; return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (r < 10 ? "0" : "") + r; };
+  var lastFrac = 0;
+  var paint = function () {
+    var frac = dur > 0 ? Math.min(1, cur / dur) : 0;
+    fill.style.transition = frac < lastFrac - 0.05 ? "none" : "width .25s linear"; // looping back to 0: jump, don't slide
+    fill.style.width = (frac * 100) + "%"; lastFrac = frac;
+    time.textContent = fmt(cur) + " / " + fmt(dur);
+  };
+  bar.addEventListener("click", function (e) { // click the bar: jump there (the click does not pause)
+    e.stopPropagation();
+    var r = track.getBoundingClientRect();
+    if (dur > 0 && r.width > 0) { var f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); cur = f * dur; paint(); cmd("seekTo", [cur, true]); }
+  });
+
+  // tell the app this page loaded, then pass the player's key events up
+  up(JSON.stringify({ event: "bridgeReady" }));
+  var infos = 0;
+  addEventListener("message", function (e) {
+    if (e.source !== y.contentWindow || typeof e.data !== "string") return;
+    var d = e.data, j = null;
+    try { j = JSON.parse(d); } catch (x) {}
+    if (j && j.event === "onStateChange" && typeof j.info === "number") state = j.info;
+    if (j && j.event === "infoDelivery" && j.info) { // currentTime / duration / state arrive here about 4 times a second
+      if (typeof j.info.playerState === "number") state = j.info.playerState;
+      if (typeof j.info.duration === "number" && j.info.duration > 0) dur = j.info.duration;
+      if (typeof j.info.currentTime === "number") { cur = j.info.currentTime; paint(); }
+    }
+    if (loop && /"event":"onStateChange"/.test(d) && /"info":0\b/.test(d)) { cmd("seekTo", [0, true]); cmd("playVideo"); } // ended: backup in case the loop parameter is ignored
+    if (/"event":"(onReady|onStateChange|onError)"/.test(d)) up(d);
+    else if (d.indexOf('"event":"infoDelivery"') > -1 && infos++ < 3) up(d);
+  });
+})();
+</script>
+</body>
+</html>
