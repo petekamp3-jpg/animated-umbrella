@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube player bridge</title>
+<!--
+  PLAYER BRIDGE  (clean version: no YouTube buttons on top of the video)
+  Host THIS file on any free https static host (GitHub Pages, Netlify, Cloudflare Pages ...).
+  Your local index.html frames it as   https://your-host/player.html?v=VIDEO_ID
+  YouTube then sees a real https page as the embedder (a Referer header is sent), so no Error 153.
+
+  What this version does:
+  - No YouTube controls of our own making: no play / skip buttons, no settings, no CC, no volume, no title and channel,
+    no fullscreen button, no YouTube logo. (controls=0 and friends, and the YouTube frame never receives the mouse.)
+  - Click (or tap) ANYWHERE on the video: it pauses / plays, with no button drawn by this page. The whole player area is
+    the click target (not only the middle). The progress bar only takes clicks while it is visible.
+  - Progress bar and time are shown ONLY after the mouse really moves over the video, and they are hidden again at the
+    start of every Short, every time it loops, and every time you click (pause / play), until the mouse moves again.
+    This page draws NO dark tint or shading over the video at any time.
+    (Moves are measured on the screen, so a Short scrolling under a resting mouse does not count as a move.)
+  - Shorts loop: when the app adds &loop=1 (it does for every Short) the video repeats forever. The loop is done by this
+    page's own code (it jumps back to 0:00 a fraction of a second before the end, and if the video ends anyway it jumps
+    back at once, with no waiting). YouTube's loop + playlist parameters are not used,
+    because "playlist mode" is what draws the previous / pause / next buttons. Safety net: if YouTube never answers
+    or the video stays ended, YouTube's own loop is switched on so it always loops.
+  - For Shorts the YouTube frame is taller than the video and a box clips it to the video's own rectangle, so YouTube's
+    title + channel bar, chain icon, "More videos", logo and dark top/bottom edges (all drawn at the frame's edges) are
+    outside what you see. The video itself is not cut. Add &margin=0 to the address to switch this off, or &edge=1
+    (any number up to 2) to make the hidden margin above and below the video bigger.
+
+  KNOWN LIMIT: YouTube's newer embedded player draws its OWN big pause icon (in a dark round tint) in the middle of the
+  video for a few seconds when a video starts, loops or is paused. That icon lives inside YouTube's cross-origin frame,
+  so no code on this page can hide, restyle or cover it. Everything this page draws itself is handled above.
+
+  It only ever embeds youtube-nocookie.com, only for a strict 11-character video id,
+  and passes the player's status back to the page that framed it. Nothing is stored or sent anywhere else.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 15px/1.5 system-ui, sans-serif; overflow: hidden;
+               -webkit-user-select: none; user-select: none }
+  p { margin: 0; padding: 1.2rem }
+  #stage { position: relative; width: 100%; height: 100% }
+  /* the box that shows the video. For Shorts the YouTube frame inside it is taller than the box (see "layout" below),
+     so everything YouTube draws at its top and bottom edge falls outside the box and is never seen */
+  #clip { position: absolute; inset: 0; overflow: hidden }
+  /* the YouTube frame never gets the mouse, so none of its own buttons can ever show up */
+  iframe { border: 0; width: 100%; height: 100%; display: block; pointer-events: none }
+  /* invisible layer over the WHOLE player area: click anywhere = pause / play */
+  #hit { position: absolute; inset: 0; z-index: 1; cursor: default; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+  /* progress bar + time: hidden (and not clickable) unless the controls are shown */
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 28px; opacity: 0; pointer-events: none; cursor: pointer; z-index: 3 }
+  #stage.ui #bar { opacity: 1; pointer-events: auto; transition: opacity .15s }
+  #track { position: absolute; left: 12px; right: 12px; bottom: 8px; height: 3px; border-radius: 3px; background: rgba(255,255,255,.35); transition: height .12s }
+  #bar:hover #track { height: 6px }
+  #fill { height: 100%; width: 0; border-radius: 3px; background: #f00 }
+  #time { position: absolute; left: 12px; bottom: 20px; padding: 2px 8px; border-radius: 10px; background: rgba(0,0,0,.55); font-size: 13px; font-variant-numeric: tabular-nums; pointer-events: none }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+(function () {
+  var up = function (s) { try { parent.postMessage(s, "*"); } catch (e) {} };
+  var stage = document.getElementById("stage");
+  var say = function (t) { document.body.innerHTML = ""; var p = document.createElement("p"); p.textContent = t; document.body.appendChild(p); };
+
+  // Opened straight from disk: no https origin, so it can't do its job.
+  if (!/^https?:$/.test(location.protocol)) { say("This page must be hosted on an https address (GitHub Pages, Netlify ...). Opened from a file it cannot fix Error 153."); return; }
+
+  var q = new URLSearchParams(location.search);
+  var id = (q.get("v") || "").replace(/[^\w-]/g, "");
+  if (id.length !== 11) { say("Missing or invalid video id. Use player.html?v=VIDEO_ID"); up(JSON.stringify({ event: "onError", info: 2 })); return; }
+
+  // controls=0 hides the bar and the title row, fs=0 the fullscreen button, disablekb=1 the keyboard shortcuts,
+  // iv_load_policy=3 the pop-up cards, cc_load_policy=0 the captions, modestbranding=1 the big logo
+  var p = new URLSearchParams({ rel: 0, playsinline: 1, autoplay: 1, enablejsapi: 1, origin: location.origin, controls: 0, fs: 0, disablekb: 1, iv_load_policy: 3, cc_load_policy: 0, modestbranding: 1 });
+  var start = parseInt(q.get("start"), 10);
+  if (start > 0) p.set("start", start);
+
+  // Shorts: loop forever, done below by this page. No "loop" / "playlist" parameters are sent to YouTube:
+  // playlist mode is what shows the prev / pause / next buttons, the chain icon and the title + channel bar.
+  var loop = q.get("loop") === "1";
+
+  var YT = "https://www.youtube-nocookie.com";
+  var y = document.createElement("iframe");
+  y.title = "YouTube video player";
+  y.allow = "autoplay; encrypted-media; picture-in-picture";
+  y.referrerPolicy = "strict-origin-when-cross-origin";
+  y.tabIndex = -1;
+  // YouTube only reports its state and time once it has heard "listening". The first try can come too early, so it is
+  // repeated every 0.4 s until YouTube answers (this is what the loop and the progress bar depend on).
+  var heard = false;
+  var hello = function () { try { y.contentWindow.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*"); } catch (e) {} };
+  y.onload = hello;
+  var helloT = setInterval(function () { if (heard) clearInterval(helloT); else hello(); }, 400);
+  y.src = YT + "/embed/" + id + "?" + p;
+  var clip = document.createElement("div"); clip.id = "clip"; stage.appendChild(clip);
+  clip.appendChild(y);
+
+  // ---- layout: hide YouTube's own title bar, buttons, logo, chain icon and dark edges WITHOUT cutting the video ----
+  // YouTube draws all of those at the top and bottom edge of its frame, not on the video. For a Short the frame is made
+  // taller than the video: the video is exactly as big as before (width-tight, centred), the extra frame height is empty
+  // black space above and below it, and the box (#clip) shows only the video's own rectangle. Nothing of the video is cut.
+  // (9:16 assumed; a Short with another shape just shows a little smaller, never cut. &margin=0 in the address turns this off.)
+  var tall = loop && q.get("margin") !== "0";
+  // EDGE = extra frame height above AND below the video, as a multiple of the video's height. YouTube draws its dark tint
+  // from the frame's top and bottom edges inwards, so the bigger this is, the further the tint sits outside the box.
+  // Default 0 = the margin this page always used (200 px + 12% of the width). Add &edge=1 (any number from 0 to 2) to the
+  // address to try a bigger one; the frame gets very tall, so leave it off unless it visibly helps.
+  var edge = parseFloat(q.get("edge")), EDGE = edge >= 0 && edge <= 2 ? edge : 0;
+  var layout = function () {
+    if (!tall) return;
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    if (!sw || !sh) return;
+    var w = Math.round(Math.min(sw, sh * 9 / 16)), hv = Math.round(w * 16 / 9), m = Math.round(Math.max(200 + 0.12 * w, EDGE * hv));
+    clip.style.cssText = "inset:auto;left:" + Math.round((sw - w) / 2) + "px;top:" + Math.round((sh - hv) / 2) + "px;width:" + w + "px;height:" + hv + "px";
+    y.style.cssText = "position:absolute;left:0;top:" + (-m) + "px;width:" + w + "px;height:" + (hv + 2 * m) + "px";
+  };
+  layout();
+  addEventListener("resize", layout);
+  if (window.ResizeObserver) new ResizeObserver(layout).observe(stage);
+
+  var cmd = function (func, args) { try { y.contentWindow.postMessage(JSON.stringify({ event: "command", func: func, args: args || [] }), YT); } catch (e) {} };
+
+  // ---- player state, and what is drawn by this page ----
+  // state: YouTube's player state (-1 not started, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued)
+  var state = -1, cur = 0, dur = 0;
+  var userPaused = false;   // true while the video is paused (by a click here or reported by YouTube)
+  var armed = false;        // true only after the mouse really moved over the video; reset at start, loop and every click
+  var render = function () {
+    stage.classList.toggle("ui", armed);  // progress bar + time (nothing is ever darkened over the video)
+  };
+  var setState = function (s) {
+    if (s === state) return;
+    state = s;
+    if (s === 1) userPaused = false; else if (s === 2) userPaused = true;
+    render();
+  };
+  var hideControls = function () { if (armed) { armed = false; render(); } };
+
+  // ---- click ANYWHERE on the video: pause / play (nothing is drawn by this page) ----
+  var hit = document.createElement("div"); hit.id = "hit"; stage.appendChild(hit);
+  var toggle = function () {
+    // not started / cued / ended (and YouTube already answered): play. Otherwise flip between pause and play.
+    var idle = heard && (state === -1 || state === 5 || state === 0);
+    if (userPaused || idle) { userPaused = false; cmd("playVideo"); }
+    else { userPaused = true; cmd("pauseVideo"); }
+    armed = false; render();  // the bar and time go away on every click, until the mouse moves again
+  };
+  hit.addEventListener("click", toggle);
+
+  // ---- progress bar and time: shown only after the mouse really moves over the video ----
+  var bar = document.createElement("div"); bar.id = "bar";
+  var track = document.createElement("div"); track.id = "track";
+  var fill = document.createElement("div"); fill.id = "fill";
+  var time = document.createElement("div"); time.id = "time"; time.textContent = "0:00 / 0:00";
+  track.appendChild(fill); bar.appendChild(track); bar.appendChild(time); stage.appendChild(bar);
+  var fmt = function (s) { s = Math.max(0, Math.floor(s || 0)); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), r = s % 60; return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (r < 10 ? "0" : "") + r; };
+  var lastFrac = 0;
+  var paint = function () {
+    var frac = dur > 0 ? Math.min(1, cur / dur) : 0;
+    fill.style.transition = frac < lastFrac - 0.05 ? "none" : "width .25s linear"; // looping back to 0: jump, don't slide
+    fill.style.width = (frac * 100) + "%"; lastFrac = frac;
+    time.textContent = fmt(cur) + " / " + fmt(dur);
+  };
+  bar.addEventListener("click", function (e) { // click the bar (only possible while it is shown): jump there, no pause
+    e.stopPropagation();
+    var r = track.getBoundingClientRect();
+    if (dur > 0 && r.width > 0) { var f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); cur = f * dur; paint(); cmd("seekTo", [cur, true]); }
+  });
+
+  // Show the controls only for a REAL mouse move: measured in screen coordinates, so a Short that scrolls (or a new
+  // Short that loads) under a resting mouse never counts. The first event only records where the mouse is.
+  var lx = null, ly = null;
+  stage.addEventListener("pointermove", function (e) {
+    if (e.pointerType === "touch") return;
+    var x = e.screenX || e.clientX, yy = e.screenY || e.clientY;
+    if (lx === null) { lx = x; ly = yy; return; }
+    if (Math.abs(x - lx) + Math.abs(yy - ly) < 3) return;
+    lx = x; ly = yy;
+    if (!armed) { armed = true; render(); }
+  });
+  stage.addEventListener("pointerleave", hideControls);
+  document.addEventListener("mouseleave", hideControls);
+  addEventListener("blur", hideControls);
+
+  // ---- Shorts loop ----
+  // 1) normal: this page jumps back to 0:00 a moment before the end (a quiet seek, no playlist mode, no end screen)
+  // 2) if the video ended anyway: jump back and play
+  // 3) safety net: if YouTube never answers, or the video stays ended, YouTube's own loop is switched on instead
+  // LEAD = how many seconds before the end the page jumps back (a little earlier than before, so the end screen with the
+  // replay arrow is not reached). AGAIN_MS = the smallest gap between two jumps; it only stops a repeated "ended" message
+  // from jumping twice, it is no longer a wait (it used to be 300 ms / 700 ms, which is the pause you saw).
+  var LEAD = 0.3, AGAIN_MS = 120;
+  var t0 = 0, tSeen = false, lastLoop = 0, endedAt = 0, native = false;
+  var restart = function (ended) {
+    hideControls();  // every loop starts with the bar and time hidden, until the mouse moves again
+    lastLoop = Date.now(); cur = 0; t0 = performance.now(); paint();
+    cmd("seekTo", [0, !!ended]);
+    if (ended) cmd("playVideo");
+  };
+  var useNativeLoop = function () {
+    if (native) return; native = true;
+    p.set("loop", 1); p.set("playlist", id);
+    y.src = YT + "/embed/" + id + "?" + p;
+  };
+  if (loop) {
+    setTimeout(function () { if (!heard) useNativeLoop(); }, 6000);
+    setInterval(function () {
+      if (native) return;
+      var now = Date.now();
+      if (state === 0) { // ended
+        if (!endedAt) endedAt = now;
+        if (now - lastLoop > AGAIN_MS) restart(true); // ended: back to the start at once
+        if (now - endedAt > 2500) useNativeLoop();
+        return;
+      }
+      endedAt = 0;
+      if (state !== 1 || dur <= 1 || !tSeen || now - lastLoop < 1200) return;
+      if (cur + (performance.now() - t0) / 1000 >= dur - LEAD) restart(false); // fills in the gaps between the ~4 updates a second
+    }, 30);
+  }
+
+  // tell the app this page loaded, then pass the player's key events up
+  up(JSON.stringify({ event: "bridgeReady" }));
+  var infos = 0;
+  addEventListener("message", function (e) {
+    if (e.source !== y.contentWindow || typeof e.data !== "string") return;
+    heard = true;
+    var d = e.data, j = null;
+    try { j = JSON.parse(d); } catch (x) {}
+    if (j && j.event === "onStateChange" && typeof j.info === "number") setState(j.info);
+    if (j && j.event === "infoDelivery" && j.info) { // currentTime / duration / state arrive here about 4 times a second
+      if (typeof j.info.playerState === "number") setState(j.info.playerState);
+      if (typeof j.info.duration === "number" && j.info.duration > 0) dur = j.info.duration;
+      if (typeof j.info.currentTime === "number") { cur = j.info.currentTime; t0 = performance.now(); tSeen = true; paint(); }
+    }
+    var endedNow = !!j && ((j.event === "onStateChange" && j.info === 0) || (j.event === "infoDelivery" && !!j.info && j.info.playerState === 0));
+    if (loop && !native && endedNow && Date.now() - lastLoop > AGAIN_MS) restart(true); // ended anyway: jump back and play right away
+    if (/"event":"(onReady|onStateChange|onError)"/.test(d)) up(d);
+    else if (d.indexOf('"event":"infoDelivery"') > -1 && infos++ < 3) up(d);
+  });
+})();
+</script>
+</body>
+</html>
