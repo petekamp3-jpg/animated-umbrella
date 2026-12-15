@@ -33,6 +33,8 @@ function show(html,u,msg){
   var doc=new DOMParser().parseFromString(html,'text/html');
   doc.querySelectorAll('meta[http-equiv]').forEach(function(e){e.remove()});
   doc.querySelectorAll('[integrity]').forEach(function(e){e.removeAttribute('integrity')});
+  // search pages redirect the frame to the real site (which refuses framing) if their own scripts run, and they work fine without them
+  if(/(^|\.)(google|duckduckgo)\.[a-z.]+$/i.test(new URL(u).hostname))doc.querySelectorAll('script').forEach(function(e){e.remove()});
   var b=doc.createElement('base');b.href=u;doc.head.insertBefore(b,doc.head.firstChild);
   var s=doc.createElement('script');s.textContent=NAV;doc.head.insertBefore(s,b.nextSibling);
   f.removeAttribute('src');f.setAttribute('sandbox','allow-scripts allow-forms allow-popups');
