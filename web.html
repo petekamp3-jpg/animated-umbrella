@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Chirp web bridge</title>
+<style>
+html,body{margin:0;height:100%;background:#fff;font:15px system-ui,-apple-system,"Segoe UI",sans-serif}
+iframe{display:block;border:0;width:100%;height:100%;background:#fff}
+#m{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:#555;background:#fff}
+#m[hidden],iframe[hidden]{display:none}
+#n{position:fixed;left:8px;bottom:8px;right:8px;padding:8px 12px;border-radius:10px;background:#000c;color:#fff;font-size:13px}
+#n[hidden]{display:none}
+</style></head><body>
+<div id="m">Loading…</div>
+<iframe id="f" hidden allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
+<div id="n" hidden></div>
+<script>
+(function(){
+'use strict';
+// This page lives on GitHub Pages (a real https address). The Nest frames it as  web.html?u=<link>
+var WORKER='https://fuzzy-guide.petekamp3.workers.dev/?url=';
+var q=new URLSearchParams(location.search);
+if(q.get('w'))WORKER=q.get('w');
+var $=function(s){return document.querySelector(s)},m=$('#m'),f=$('#f'),n=$('#n'),seq=0,last='',lastT=0;
+// goes inside every page: links and GET forms ask this page to load the next address
+var NAV='(function(){var P=function(u){parent.postMessage({chirpWeb:u},"*")};'
++'document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();P(a.href)},true);'
++'document.addEventListener("submit",function(e){var f=e.target;if(!f||String(f.method||"get").toLowerCase()!=="get")return;e.preventDefault();var u=new URL(f.action);new FormData(f).forEach(function(v,k){if(typeof v==="string")u.searchParams.set(k,v)});P(u.href)},true)})();';
+function note(t){n.textContent=t||'';n.hidden=!t}
+function say(t){m.hidden=false;f.hidden=true;m.textContent=t}
+function valid(u){try{var x=new URL(u);return/^https?:$/.test(x.protocol)?x.href:''}catch(e){return''}}
+function show(html,u){
+  var doc=new DOMParser().parseFromString(html,'text/html');
+  doc.querySelectorAll('meta[http-equiv]').forEach(function(e){e.remove()});
+  doc.querySelectorAll('[integrity]').forEach(function(e){e.removeAttribute('integrity')});
+  var b=doc.createElement('base');b.href=u;doc.head.insertBefore(b,doc.head.firstChild);
+  var s=doc.createElement('script');s.textContent=NAV;doc.head.insertBefore(s,b.nextSibling);
+  f.removeAttribute('src');f.setAttribute('sandbox','allow-scripts allow-forms allow-popups');
+  f.srcdoc='<!doctype html>'+doc.documentElement.outerHTML;
+  m.hidden=true;f.hidden=false;note('');
+}
+function direct(u,why){
+  f.removeAttribute('srcdoc');f.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups');
+  f.src=u;m.hidden=true;f.hidden=false;note(why+' Showing the site directly; if it is blank, the site refuses to be framed.');
+}
+function load(raw){
+  var u=valid(raw);if(!u)return say('That is not a valid link.');
+  var my=++seq;say('Loading…');
+  var ac=typeof AbortController==='function'?new AbortController():null,tm=setTimeout(function(){ac&&ac.abort()},15000);
+  fetch(WORKER+encodeURIComponent(u),ac?{signal:ac.signal}:{}).then(function(r){
+    if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(t){
+    clearTimeout(tm);if(my!==seq)return;
+    if(!/<html|<body|<!doctype/i.test(t.slice(0,3000)))throw new Error('not a web page');
+    show(t,u);
+  }).catch(function(e){clearTimeout(tm);if(my===seq)direct(u,'The Worker could not load it ('+((e&&e.message)||e)+').')});
+}
+window.addEventListener('message',function(e){
+  if(e.source!==f.contentWindow||!e.data||typeof e.data.chirpWeb!=='string')return;
+  var now=Date.now();if(e.data.chirpWeb===last&&now-lastT<500)return;last=e.data.chirpWeb;lastT=now;
+  load(e.data.chirpWeb);
+});
+var u0=q.get('u');
+if(u0)load(u0);else say('Add ?u=https://example.com to the address.');
+})();
+</script>
+</body></html>
