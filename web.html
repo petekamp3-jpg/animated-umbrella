@@ -52,7 +52,17 @@ function load(raw){
     clearTimeout(tm);if(my!==seq)return;
     if(!/<html|<body|<!doctype/i.test(t.slice(0,3000)))throw new Error('not a web page');
     show(t,u);
-  }).catch(function(e){clearTimeout(tm);if(my===seq)direct(u,'The Worker could not load it ('+((e&&e.message)||e)+').')});
+  }).catch(function(e){clearTimeout(tm);if(my!==seq)return;
+    var why=(e&&e.message)||String(e);
+    if(!/^HTTP|not a web page/.test(why)){
+      // "Failed to fetch": find out whether the Worker is unreachable or just missing its CORS header
+      fetch(WORKER+encodeURIComponent('https://example.com'),{mode:'no-cors'}).then(function(){
+        if(my===seq)direct(u,'The Worker answered but did not send the CORS header, so the browser hid the reply. Redeploy worker.js from your GitHub repo.')
+      },function(){
+        if(my===seq)direct(u,'The browser could not reach the Worker at all (an extension, firewall or the address is blocking it): '+WORKER.split('/?')[0]+'.')
+      });
+    }else direct(u,'The Worker could not load it ('+why+').');
+  });
 }
 window.addEventListener('message',function(e){
   if(e.source!==f.contentWindow||!e.data||typeof e.data.chirpWeb!=='string')return;
